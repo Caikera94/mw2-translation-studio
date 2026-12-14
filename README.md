@@ -9,8 +9,12 @@ Feito por Caikera.
 
 ## Download
 
-Baixe o `MW2 Translation Studio.exe` pronto na página de
-[Releases](../../releases/latest). Ele não precisa de Python instalado.
+**Só quer jogar em português?** Baixe a tradução pronta na
+[Release da tradução](../../releases/tag/traducao-ptbr-v1.0): tem um instalador para o MW2 de
+32 bits e outro para o de 64 bits (atualização da Steam / Microsoft Store).
+
+**Quer traduzir ou mexer na tradução?** Baixe o `MW2 Translation Studio.exe` pronto na
+[Release do Studio](../../releases/tag/v11.0). Ele não precisa de Python instalado.
 
 Coloque o `.exe` numa pasta só dele. O Studio guarda ao lado do `.exe` o projeto de tradução
 (`translation\`), a configuração e a pasta `OAT`.
