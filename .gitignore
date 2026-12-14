@@ -1,0 +1,36 @@
+# --- Python ---
+__pycache__/
+*.pyc
+
+# --- Configuração local (contém a chave da API do DeepL: NUNCA versionar) ---
+mw2_studio_v11_config.json
+mw2_studio_v11_config.json.bak
+*.tmp
+
+# --- Arquivos binários do jogo (FastFiles do MW2 / MW2CR) ---
+*.ff
+
+# --- Gerados / grandes (podem ser recriados pelo Studio) ---
+dist/
+FF_Recompilados/
+Pacote_Instalador/
+*.dat
+translation.rar
+backups/
+translation/backups/
+*.corrompido_*.json
+
+# --- Logs ---
+studio_crash_report.log
+install_crash.log
+
+# --- Cópias de segurança manuais e projeto antigo ---
+*.bak_*
+portuguese/
+
+# --- Studio compilado pelo "Compilar Studio EXE.bat" ---
+/MW2 Translation Studio.exe
+build_studio/
+
+# --- OAT próprio do Studio (executáveis e arquivos de trabalho: zone_raw, zone_dump) ---
+/OAT/
