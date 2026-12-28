@@ -10,8 +10,8 @@ Feito por Caikera.
 ## Download
 
 **Só quer jogar em português?** Baixe a tradução pronta na
-[Release da tradução](../../releases/tag/traducao-ptbr-v1.0): tem um instalador para o MW2 de
-32 bits e outro para o de 64 bits (atualização da Steam / Microsoft Store).
+[Release da tradução](../../releases/tag/traducao-ptbr-v2.0): um instalador só, que serve para o
+MW2 de 32 bits e para o de 64 bits (atualização da Steam / Microsoft Store).
 
 **Quer traduzir ou mexer na tradução?** Baixe o `MW2 Translation Studio.exe` pronto na
 [Release do Studio](../../releases/tag/v11.1). Ele não precisa de Python instalado.
