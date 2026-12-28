@@ -14,7 +14,7 @@ Feito por Caikera.
 32 bits e outro para o de 64 bits (atualização da Steam / Microsoft Store).
 
 **Quer traduzir ou mexer na tradução?** Baixe o `MW2 Translation Studio.exe` pronto na
-[Release do Studio](../../releases/tag/v11.0). Ele não precisa de Python instalado.
+[Release do Studio](../../releases/tag/v11.1). Ele não precisa de Python instalado.
 
 Coloque o `.exe` numa pasta só dele. O Studio guarda ao lado do `.exe` o projeto de tradução
 (`translation\`), a configuração e a pasta `OAT`.
@@ -23,10 +23,11 @@ Coloque o `.exe` numa pasta só dele. O Studio guarda ao lado do `.exe` o projet
 
 - Windows.
 - Uma cópia do MW2 (2009), de 32 ou de 64 bits.
-- O [OpenAssetTools (OAT)](https://github.com/Laupetin/OpenAssetTools): na primeira vez que
-  abrir, o Studio cria a pasta `OAT` ao lado do `.exe`. Copie para lá o `Linker.exe`, o
-  `Unlinker.exe` e o resto do OAT. Para o MW2 de 64 bits (atualização da Steam / Microsoft
-  Store), use o OAT de 64 bits.
+- O OpenAssetTools (OAT) na versão
+  [OAT IW5X64 v1.1](https://github.com/Caikera94/oat-iw5x64/releases/tag/v1.1-iw5x64), que abre
+  os `.ff` do MW2 de 32 e de 64 bits: na primeira vez que abrir, o Studio cria a pasta `OAT`
+  ao lado do `.exe`. Copie para lá o `Linker.exe`, o `Unlinker.exe` e o resto do OAT. É um
+  fork do [OpenAssetTools](https://github.com/Laupetin/OpenAssetTools).
 - Opcional: uma chave da API do DeepL, para tradução automática pelo DeepL. Sem ela, o
   Studio usa o Google Tradutor.
 
@@ -40,6 +41,8 @@ Nenhum arquivo do jogo vem neste repositório: os textos são extraídos da sua 
 - **Aba 2: Legendas dos vídeos** (`video/subtitles.csv`).
 - **Aba 3: Construtor do instalador.** Gera um `.exe` que instala a tradução no jogo do
   jogador, com backup opcional dos arquivos originais.
+  Com a pasta das duas versões do jogo preenchida, sai um instalador único para 32 e 64
+  bits, que reconhece sozinho a versão do jogador.
 - **Aba 4: Organizador do .json**, dividido por missão na ordem do jogo.
 - **Aba 5: Revisão externa:** exporta e importa um `.json` para um revisor.
 - **Ferramentas:** porte da tradução oficial do MW2 Campaign Remastered, verificação de

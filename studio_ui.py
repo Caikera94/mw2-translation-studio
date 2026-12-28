@@ -723,6 +723,18 @@ class UiMixin:
         ttk.Entry(cfg_box, textvariable=self.inst_ico_path_var).grid(row=8, column=1, sticky="ew", padx=4, pady=3)
         ttk.Button(cfg_box, text="Procurar...", width=11, command=self._browse_inst_ico).grid(row=8, column=2, padx=4, pady=3)
 
+        # Instalador único: com a pasta da outra versão preenchida, o pacote serve ao MW2 de 32 e ao de 64 bits
+        ttk.Label(cfg_box, text="MW2 da outra versão:").grid(row=9, column=0, sticky="w", padx=4, pady=3)
+        ttk.Entry(cfg_box, textvariable=self.game_dir_other).grid(row=9, column=1, sticky="ew", padx=4, pady=3)
+        other_btns = ttk.Frame(cfg_box)
+        other_btns.grid(row=9, column=2, padx=4, pady=3)
+        ttk.Button(other_btns, text="Procurar...", width=11, command=self.browse_other_game_dir).pack(side="left")
+        ttk.Button(other_btns, text="🔍", width=3, command=self.detect_other_game_dir).pack(side="left", padx=(4, 0))
+        ttk.Label(
+            cfg_box, font=("Segoe UI", 8), foreground="#555555",
+            text="Preencha para gerar UM instalador para 32 e 64 bits. Vazio: só a versão da 'Pasta do MW2' lá de cima."
+        ).grid(row=10, column=1, columnspan=2, sticky="w", padx=4)
+
         bottom_left = ttk.Frame(left_col)
         bottom_left.pack(fill="both", expand=True)
 
@@ -785,7 +797,7 @@ class UiMixin:
 
         ttk.Button(
             actions_box,
-            text=f"🎬 Abrir Pasta de Arquivos Extras ('{EXTRAS_DIRNAME}\\main\\video' — coloque o legal.bik aqui)",
+            text=f"🎬 Abrir Pasta de Arquivos Extras ('{EXTRAS_DIRNAME}\\main\\video' — coloque os .bik aqui)",
             command=self.open_extras_folder
         ).pack(fill="x", pady=(6, 0))
 

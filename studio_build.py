@@ -127,13 +127,20 @@ class BuildMixin:
         if os.path.isdir(main_search_path):
             cmd += ["--search-path", main_search_path]
         try:
-            subprocess.run(
+            res = subprocess.run(
                 cmd, cwd=oat_path, capture_output=True, text=True, errors="replace",
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
                 timeout=300
             )
         except subprocess.TimeoutExpired:
             return False, f"Tempo limite de 5 minutos excedido durante a extração de '{ff_name}.ff'.", 0
+
+        if res.returncode != 0:
+            # Extração incompleta (disco cheio, .FF danificado...): um .str cortado viraria falas faltando no jogo
+            shutil.rmtree(zone_dump_dir, ignore_errors=True)
+            lines = ((res.stdout or "") + "\n" + (res.stderr or "")).strip().splitlines()
+            errors = [x for x in lines if "ERROR" in x] or lines[-3:]
+            return False, f"O Unlinker não conseguiu extrair '{ff_name}.ff' por completo: " + " | ".join(errors[:3]), 0
 
         if not os.path.isdir(zone_dump_dir):
             return False, f"Unlinker não gerou zone_dump para '{ff_name}.ff'.", 0
@@ -427,6 +434,20 @@ class BuildMixin:
         trail = en_val[len(en_val.rstrip(" \t")):]
         return lead + core + trail
 
+    @staticmethod
+    def _match_source_key_binds(en_val, pt_val):
+        """O comando de tecla da tradução segue o do inglês DESTA versão do jogo. O banco tem um texto só por
+        chave, mas o jogo de 32 bits usa [{+activate}] onde o de 64 bits usa [{+usereload}]: com o comando da
+        outra versão, a dica mostrava a tecla errada. Só troca quando há um único comando diferente de cada lado."""
+        bind_re = r"\[\{[^}]*\}\]"
+        en_binds, pt_binds = re.findall(bind_re, en_val), re.findall(bind_re, pt_val)
+        if len(en_binds) != len(pt_binds):
+            return pt_val
+        only_en, only_pt = set(en_binds) - set(pt_binds), set(pt_binds) - set(en_binds)
+        if len(only_en) != 1 or len(only_pt) != 1:
+            return pt_val
+        return pt_val.replace(only_pt.pop(), only_en.pop())
+
     def _build_str_file_bytes(self, ff_name, order, entries, use_pt=True):
         out_lines = [
             f'// Dumped from fastfile "{ff_name}".\n',
@@ -441,7 +462,7 @@ class BuildMixin:
                 pt_val = self.global_translations.get(r_id, "").strip()
                 if pt_val:
                     translated_count += 1
-                    chosen_txt = self._with_source_edge_spaces(en_val, pt_val)
+                    chosen_txt = self._with_source_edge_spaces(en_val, self._match_source_key_binds(en_val, pt_val))
                 else:
                     chosen_txt = en_val
             else:
@@ -608,6 +629,12 @@ class BuildMixin:
                 return False
 
             if os.path.isfile(built_ff) and res.returncode == 0:
+                # O OAT 1.1 avisa quando o .FF compilado ficou sem algo que o original tem
+                lost = [x for x in ((res.stdout or "") + "\n" + (res.stderr or "")).splitlines()
+                        if "but the built zone does not" in x or "are missing from the built zone" in x]
+                if lost:
+                    safe_log(f"    ⚠ [{ff_name}] O .FF compilado ficou sem itens do original "
+                             "(extraia os textos de novo):\n" + "\n".join(lost[:5]))
                 dest_ff = os.path.join(self.recompiled_dir, f"{ff_name}.ff")
                 tmp_dest = dest_ff + ".tmp"
                 shutil.copy2(built_ff, tmp_dest)
@@ -794,8 +821,118 @@ class BuildMixin:
     # =========================================================================
     # PASSO 4: EXPORTADOR DE PACOTE PARA O INSTALADOR (.DAT)
     # =========================================================================
+    def _unified_package_games(self):
+        """Pastas das duas versões do jogo para o instalador único: ({"32bit": pasta, "64bit": pasta}, "").
+        Sem a pasta da outra versão preenchida: (None, "") e o pacote sai só para a versão da pasta principal.
+        Se a pasta preenchida não serve: (None, motivo)."""
+        other = self.game_dir_other.get().strip()
+        if not other:
+            return None, ""
+        main = self.game_dir.get().strip()
+        games = {}
+        for path in (main, other):
+            arch = game_dir_arch(path)
+            if not arch or not os.path.isdir(os.path.join(path, "zone", "english")):
+                return None, f"Não encontrei o {GAME_SP_EXE} e a pasta zone\\english do MW2 em:\n{path or '(vazio)'}"
+            if arch in games:
+                return None, (f"As duas pastas são do MW2 de {GAME_ARCH_LABELS[arch]}:\n{main}\n{other}\n\n"
+                              "O instalador único precisa de uma pasta de cada versão (32 e 64 bits).")
+            games[arch] = path
+        for path in games.values():
+            problem = self._oat_setup_problem(path, self.oat_dir.get().strip())
+            if problem:
+                return None, problem
+        return games, ""
+
+    def _extract_originals_for_package(self, game_path, oat_path, dest_dir, safe_log):
+        """Extrai os textos e o .zone de todos os .FF da campanha direto do jogo original, cada um na sua pasta
+        (dest_dir\\<ff>), em paralelo. Não usa nem altera 'translation/exported', que guarda uma versão só."""
+        zone_dir = os.path.join(game_path, "zone", "english")
+        names = sorted(os.path.splitext(f)[0] for f in os.listdir(zone_dir)
+                       if f.lower().endswith(".ff") and is_singleplayer_ff(f))
+        if not names:
+            raise RuntimeError(f"Nenhum .FF da campanha em '{zone_dir}'.")
+        for ff_name in names:
+            reason = self._translated_game_ff_reason(ff_name, game_path)
+            if reason:
+                raise RuntimeError(f"O pacote precisa dos .FF originais em inglês, mas {reason}.\nPasta: {game_path}\n"
+                                   "Restaure o inglês nesse jogo e gere o pacote de novo.")
+
+        def unlink(ff_name):
+            out = os.path.join(dest_dir, ff_name)
+            os.makedirs(out, exist_ok=True)
+            res = subprocess.run(
+                [os.path.join(oat_path, "Unlinker.exe"), os.path.join(zone_dir, f"{ff_name}.ff"),
+                 "--include-assets", "localize,stringtable", "-o", out],
+                cwd=out, capture_output=True, text=True, errors="replace", timeout=300,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            if res.returncode != 0:
+                tail = ((res.stdout or "") + "\n" + (res.stderr or "")).strip().splitlines()[-3:]
+                raise RuntimeError(f"O Unlinker não conseguiu extrair '{ff_name}.ff' de '{game_path}': " + " | ".join(tail))
+
+        workers = max(1, min(6, int((os.cpu_count() or 2) * 0.75)))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            list(ex.map(unlink, names))
+        safe_log(f"    {len(names)} .FF da campanha lidos.")
+        return names
+
+    def _write_version_to_package(self, payload_zip, arch, game_path, src_dir, ff_names, safe_log):
+        """Grava os textos de uma versão do jogo no pacote, em '<versão>/<ff>/...'. Devolve a lista de .FF dela."""
+        fastfiles = []
+        for ff_name in ff_names:
+            is_common = ff_name.lower() == "common"
+            ff_dir = os.path.join(src_dir, ff_name)
+            loc_dir = os.path.join(ff_dir, "english", "localizedstrings")
+            str_files = (sorted(f for f in os.listdir(loc_dir) if f.lower().endswith(".str"))
+                         if os.path.isdir(loc_dir) else [])
+            if not str_files:
+                continue
+            base = f"{arch}/{ff_name}"
+            translated = total = 0
+            members = []
+            for sfname in str_files:
+                order, entries = self._parse_str_file_entries(os.path.join(loc_dir, sfname))
+                pt_bytes, count = self._build_str_file_bytes(ff_name, order, entries, use_pt=True)
+                en_bytes, _ = self._build_str_file_bytes(ff_name, order, entries, use_pt=False)
+                translated += count
+                total += len(order)
+                members += [(f"{base}/str_pt/{sfname}", pt_bytes), (f"{base}/str_en/{sfname}", en_bytes)]
+            if translated == 0 and not is_common:
+                safe_log(f" [Pulando] '{ff_name}.ff' (0 strings traduzidas).")
+                continue
+
+            if is_common:
+                csv_path = os.path.join(ff_dir, "video", "subtitles.csv")
+                rows = (self._subtitle_rows_from_files(csv_path, os.path.join(loc_dir, "common.str"))
+                        if os.path.isfile(csv_path) else [])
+                if not rows:
+                    raise RuntimeError(f"O 'video/subtitles.csv' não foi encontrado no common.ff de '{game_path}'.")
+                members += [(f"{base}/video_pt/subtitles.csv", self._build_subtitles_csv_bytes(True, rows)),
+                            (f"{base}/video_en/subtitles.csv", self._build_subtitles_csv_bytes(False, rows))]
+
+            with open(os.path.join(ff_dir, "zone_source", f"{ff_name}.zone"), "r", encoding="utf-8",
+                      errors="replace") as f:
+                zone_text = self._clean_zone_content(f.read(), required_str_files=str_files, is_common=is_common)
+            members.append((f"{base}/zone_source/{ff_name}.zone", zone_text.encode("utf-8")))
+            for name, data in members:
+                payload_zip.writestr(name, data)
+
+            orig_ff = os.path.join(game_path, "zone", "english", f"{ff_name}.ff")
+            fastfiles.append({
+                "ff_name": ff_name, "str_files": str_files, "has_video_csv": is_common,
+                "translated_strings": translated, "total_strings": total,
+                "orig_size": os.path.getsize(orig_ff), "orig_sha1": self._sha1_of_file(orig_ff),
+            })
+            safe_log(f" ✅ [{GAME_ARCH_LABELS[arch]}] '{ff_name}.ff': {translated}/{total} linhas"
+                     + (f" + legendas dos vídeos ({len(rows)})" if is_common else ""))
+        return fastfiles
+
     def export_installer_payload(self):
         if self.is_busy:
+            return
+        unified_games, problem = self._unified_package_games()
+        if problem:
+            messagebox.showerror("Instalador Único (32 + 64 bits)", problem)
             return
         self._commit_current_row()
         self._commit_current_csv_row()
@@ -807,8 +944,8 @@ class BuildMixin:
             messagebox.showwarning("Aviso", "Ainda não há traduções salvas no banco JSON para exportar!")
             return
 
-        extracted_ffs = self._get_extracted_ff_list()
-        if not extracted_ffs:
+        extracted_ffs = [] if unified_games else self._get_extracted_ff_list()
+        if not extracted_ffs and not unified_games:
             messagebox.showwarning("Aviso", "Extraia os arquivos .FF da campanha primeiro antes de gerar o pacote.")
             return
 
@@ -840,9 +977,12 @@ class BuildMixin:
 
         def worker():
             self.is_busy = True
+            payload_path = os.path.join(self.installer_pkg_dir, PAYLOAD_FILENAME)
+            # Gravado com outro nome e trocado só no fim: um erro no meio não deixa um pacote incompleto no lugar
+            payload_tmp = payload_path + ".tmp"
+            extract_tmp = None
             try:
                 os.makedirs(self.installer_pkg_dir, exist_ok=True)
-                payload_path = os.path.join(self.installer_pkg_dir, PAYLOAD_FILENAME)
 
                 safe_log("=====================================================================")
                 safe_log("GERANDO PACOTE DE DISTRIBUIÇÃO PARA O INSTALADOR (PT-BR + BACKUP EN)")
@@ -860,7 +1000,11 @@ class BuildMixin:
                 # Versão do jogo usada para gerar o pacote (32 ou 64 bits): o instalador só instala na mesma versão,
                 # porque o .zone declara o jogo (IW4/IW4MS) e os .FF das duas versões são diferentes
                 game_arch = game_dir_arch(game_path)
-                if game_arch:
+                if unified_games:
+                    manifest["format_version"] = "12.0"
+                    manifest["versions"] = {}
+                    safe_log("• Instalador ÚNICO: o pacote leva as versões de 32 e de 64 bits do jogo.\n")
+                elif game_arch:
                     manifest["game_arch"] = game_arch
                     safe_log(f"• Versão do jogo do pacote: {GAME_ARCH_LABELS[game_arch]} ({GAME_SP_EXE}).\n")
                 else:
@@ -870,7 +1014,7 @@ class BuildMixin:
                 compression_mode = getattr(zipfile, "ZIP_LZMA", zipfile.ZIP_DEFLATED)
 
                 game_zone_dir = os.path.join(game_path, "zone", "english")
-                record_signatures = os.path.isdir(game_zone_dir)
+                record_signatures = os.path.isdir(game_zone_dir) and not unified_games
                 if record_signatures and os.path.isfile(os.path.join(game_zone_dir, "mw2_traducao_status.json")):
                     # O jogo do desenvolvedor já está com a tradução instalada: os .FF não são os originais
                     record_signatures = False
@@ -879,7 +1023,16 @@ class BuildMixin:
                 elif record_signatures:
                     safe_log("• Registrando tamanho/hash dos .FF originais para o instalador verificar a versão do jogo...\n")
 
-                with zipfile.ZipFile(payload_path, "w", compression=compression_mode) as payload_zip:
+                with zipfile.ZipFile(payload_tmp, "w", compression=compression_mode) as payload_zip:
+                    if unified_games:
+                        extract_tmp = tempfile.mkdtemp(prefix="MW2_pacote_unico_")
+                    for arch, arch_game in sorted((unified_games or {}).items()):
+                        safe_log(f"\n--- MW2 de {GAME_ARCH_LABELS[arch]}: {arch_game}")
+                        src_dir = os.path.join(extract_tmp, arch)
+                        names = self._extract_originals_for_package(arch_game, oat_path, src_dir, safe_log)
+                        manifest["versions"][arch] = {"fastfiles": self._write_version_to_package(
+                            payload_zip, arch, arch_game, src_dir, names, safe_log)}
+
                     for ff_name in extracted_ffs:
                         is_common = (ff_name.lower() == "common")
                         cache_ff_str_dir = os.path.join(self.extracted_str_dir, ff_name)
@@ -1014,6 +1167,7 @@ class BuildMixin:
 
                     payload_zip.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
 
+                os.replace(payload_tmp, payload_path)
                 root_copy = os.path.join(self.base_dir, PAYLOAD_FILENAME)
                 if not self._is_same_file(payload_path, root_copy):
                     try:
@@ -1023,17 +1177,28 @@ class BuildMixin:
                 self.root.after(0, lambda p=payload_path: self.inst_payload_path_var.set(p))
 
                 size_kb = os.path.getsize(payload_path) / 1024.0
+                ff_summary = " + ".join(
+                    f"{len(v['fastfiles'])} de {GAME_ARCH_LABELS[a]}" for a, v in manifest.get("versions", {}).items()
+                ) or str(len(manifest["fastfiles"]))
                 safe_log("\n=====================================================================")
                 safe_log("🎉 PACOTE DO INSTALADOR GERADO COM SUCESSO!")
                 safe_log(f"   Arquivo: {payload_path}")
                 safe_log(f"   Cópia sincronizada na raiz: {root_copy}")
-                safe_log(f"   Tamanho Total Comprimido: {size_kb:,.1f} KB ({len(manifest['fastfiles'])} arquivos .FF incluídos)")
+                safe_log(f"   Tamanho Total Comprimido: {size_kb:,.1f} KB ({ff_summary} arquivos .FF incluídos)")
                 safe_log("   Contém: Arquivos .zone limpos + Textos .STR + StringTable video/subtitles.csv no common.ff!")
                 safe_log("=====================================================================")
 
             except Exception:
                 safe_log("\n[ERRO AO EXPORTAR PACOTE]:\n" + traceback.format_exc())
+                safe_log("O pacote NÃO foi atualizado.")
             finally:
+                if extract_tmp:
+                    shutil.rmtree(extract_tmp, ignore_errors=True)
+                if os.path.isfile(payload_tmp):
+                    try:
+                        os.remove(payload_tmp)
+                    except OSError:
+                        pass
                 self.is_busy = False
 
         # Trava ligada ANTES de a thread começar (um clique duplo rápido não inicia duas operações)

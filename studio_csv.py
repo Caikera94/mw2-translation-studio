@@ -836,8 +836,40 @@ class CsvMixin:
         self.stop_batch_flag = False
         threading.Thread(target=worker, daemon=True).start()
 
-    def _build_subtitles_csv_bytes(self, use_pt=True):
-        if not self.csv_rows_data:
+    def _subtitle_rows_from_files(self, csv_path, common_str_path):
+        """Linhas do subtitles.csv de uma versão do jogo (32 ou 64 bits), com a tradução do banco, SEM mexer na
+        tabela aberta na Aba 2. As duas versões têm tabelas diferentes (a de 64 bits não tem as linhas do
+        cod_intro). A regra de qual tradução usar é a mesma de _load_csv_file_into_memory."""
+        order, entries = self._parse_str_file_entries(common_str_path)
+        ref_to_en = {r: entries[r]["en"] for r in order if r.startswith("VIDSUBTITLES_")}
+        en_to_ref = {self._normalize_en_key(en): r for r, en in ref_to_en.items()}
+        with open(csv_path, "rb") as f:
+            raw = f.read()
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode("windows-1252", errors="replace")
+
+        rows = []
+        for idx, row in enumerate(csv.reader(io.StringIO(text))):
+            if len(row) < 4 or not row[0].strip():
+                continue
+            movie, t_start, t_end = row[0].strip(), row[1].strip(), row[2].strip()
+            en = self._sanitize_csv_subtitle_text(row[3].replace("\r\n", "\n").replace("\n", "\\n"))
+            ref_id = en_to_ref.get(self._normalize_en_key(en), f"CSV_ROW_{idx+1:03d}")
+            if ref_id in ref_to_en:
+                en = self._sanitize_csv_subtitle_text(ref_to_en[ref_id])
+            pt = self.global_translations.get(ref_id, "").strip() if ref_id.startswith("VIDSUBTITLES_") else ""
+            if not pt:
+                pt = (self.csv_custom_pt_map.get(f"{movie}|{t_start}|{t_end}", "")
+                      or self.csv_custom_pt_map.get(ref_id, "")
+                      or self.global_translations.get(ref_id, "")).strip()
+            rows.append({"movie": movie, "start": t_start, "end": t_end, "ref_id": ref_id, "en": en, "pt": pt})
+        return rows
+
+    def _build_subtitles_csv_bytes(self, use_pt=True, rows=None):
+        """rows: linhas de outra versão do jogo (_subtitle_rows_from_files); sem ele, usa a tabela da Aba 2."""
+        if rows is None and not self.csv_rows_data:
             csv_path = self._find_original_subtitles_csv_path()
             if csv_path:
                 self._load_csv_file_into_memory(csv_path)
@@ -845,7 +877,7 @@ class CsvMixin:
         buf = io.StringIO()
         writer = csv.writer(buf, lineterminator="\n", quoting=csv.QUOTE_MINIMAL)
 
-        for item in self.csv_rows_data:
+        for item in (self.csv_rows_data if rows is None else rows):
             if use_pt and item["pt"].strip():
                 chosen = self._sanitize_csv_subtitle_text(item["pt"])
             else:

@@ -224,7 +224,10 @@ class InstallerBuilderMixin:
         # Pacote do jogo de 64 bits com o OAT de 32 bits: o instalador falharia no PC de quem for instalar
         try:
             with zipfile.ZipFile(payload, "r") as zf_chk:
-                payload_arch = json.loads(zf_chk.read("manifest.json").decode("utf-8")).get("game_arch", "32bit")
+                chk_manifest = json.loads(zf_chk.read("manifest.json").decode("utf-8"))
+            # Pacote único (32 + 64 bits) também precisa do OAT de 64 bits, que abre os .FF das duas versões
+            payload_arch = ("64bit" if "64bit" in chk_manifest.get("versions", {})
+                            else chk_manifest.get("game_arch", "32bit"))
         except Exception:
             payload_arch = "32bit"
         if payload_arch == "64bit" and detect_pe_arch(unlinker) == "32bit":

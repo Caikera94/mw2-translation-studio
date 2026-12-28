@@ -74,13 +74,31 @@ class PersistenceMixin:
             self.refresh_ff_list()
             self._update_oat_status_label()  # a versão do jogo (32/64 bits) pode ter mudado
 
+    def browse_other_game_dir(self):
+        folder = filedialog.askdirectory(title="Pasta do MW2 da outra versão (32 ou 64 bits)")
+        if folder:
+            self.game_dir_other.set(folder)
+            self._save_config_and_memory()
+
+    def detect_other_game_dir(self):
+        found = find_other_version_game_dir(self.game_dir.get().strip())
+        if found:
+            self.game_dir_other.set(found)
+            self._save_config_and_memory()
+        else:
+            messagebox.showinfo(
+                "Outra Versão Não Encontrada",
+                "Não achei o MW2 da outra versão (32 ou 64 bits) ao lado da pasta principal do jogo.\n\n"
+                "Use 'Procurar...' para indicar a pasta.")
+
     def auto_detect_game_dir(self, silent=False):
         found = None
         if os.name == "nt":
             import winreg
+            # 10180 = MW2 (2009). Antes era 42680, que é o MW3: com os dois instalados, o Studio abria a pasta do MW3
             reg_paths = [
-                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App 42680", "InstallLocation"),
-                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Steam App 42680", "InstallLocation"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App 10180", "InstallLocation"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Steam App 10180", "InstallLocation"),
             ]
             for hkey, subkey, val_name in reg_paths:
                 try:
@@ -241,6 +259,7 @@ class PersistenceMixin:
 
             self._atomic_write_json(self.config_file, {
                     "game_dir": self.game_dir.get(),
+                    "game_dir_other": self.game_dir_other.get().strip(),
                     "oat_dir": self.oat_dir.get(),
                     "api_provider": self.api_provider_var.get(),
                     "deepl_api_key": self.deepl_key_var.get().strip(),
@@ -380,6 +399,7 @@ class PersistenceMixin:
                 if not isinstance(cfg, dict):
                     raise ValueError("o conteúdo não é um objeto JSON")
                 self.game_dir.set(cfg.get("game_dir") or cfg.get("mw2_dir", ""))
+                self.game_dir_other.set(cfg.get("game_dir_other") or "")
                 # O OAT não vem mais do config: é sempre a pasta OAT ao lado do Studio (ver auto_detect_oat_dir)
                 p_prov = cfg.get("api_provider") or cfg.get("provider")
                 if p_prov:

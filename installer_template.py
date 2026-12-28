@@ -16,6 +16,7 @@ import traceback
 import threading
 import subprocess
 import webbrowser
+import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -38,7 +39,8 @@ BACKUP_DIRNAME = "_backup_original_mw2_ptbr"
 # Arquivos extras (ex.: vídeos .bik) ficam no pacote em "__extras__/<caminho relativo ao jogo>"
 EXTRA_PREFIX = "__extras__/"
 PAYLOAD_FILENAME = "mw2_ptbr_payload.dat"
-# Versão do jogo (32 ou 64 bits) para a qual o pacote foi gerado. Pacotes antigos não gravavam a versão: são de 32 bits.
+# Versão do jogo (32 ou 64 bits) para a qual o pacote foi gerado. O pacote único tem as duas ("versions" no manifest,
+# arquivos em "32bit/..." e "64bit/..."). Pacotes antigos não gravavam a versão: são de 32 bits.
 ARCH_LABELS = {"32bit": "32 bits", "64bit": "64 bits"}
 # Subpastas de zone_dump que o Unlinker usa: iw4 (jogo de 32 bits) e iw4ms (jogo de 64 bits)
 OAT_DUMP_GAME_DIRNAMES = ("iw4", "iw4ms", "iw5")
@@ -362,7 +364,7 @@ class MW2GameVicioClassicInstaller:
         self.rb_restore.pack(anchor="w", pady=2)
 
         self.chk_backup = ttk.Checkbutton(
-            op_box, text="Opcional: guardar cópia dos .FF originais (restauração exata; ocupa espaço extra)",
+            op_box, text="Opcional: guardar cópia dos .FF originais",
             variable=self.backup_originals_var, style="White.TCheckbutton"
         )
         self.chk_backup.pack(anchor="w", pady=(4, 0))
@@ -553,22 +555,84 @@ class MW2GameVicioClassicInstaller:
             self.game_dir_var.set(os.path.dirname(os.path.abspath(file_p)))
             self.validate_selected_game_path()
 
-    def _payload_game_arch(self):
-        """Versão do jogo (32bit/64bit) gravada no pacote pelo Studio. Pacotes antigos não têm o campo: 32 bits."""
+    @staticmethod
+    def _read_manifest(payload_path):
+        with zipfile.ZipFile(payload_path, "r") as zf:
+            return json.loads(zf.read("manifest.json").decode("utf-8"))
+
+    def _payload_manifest(self):
         payload_path = self.dev_payload_path.get().strip()
-        cache = getattr(self, "_payload_arch_cache", None)
+        cache = getattr(self, "_payload_manifest_cache", None)
         if cache and cache[0] == payload_path:
             return cache[1]
-        arch = "32bit"
         try:
-            with zipfile.ZipFile(payload_path, "r") as zf:
-                found = json.loads(zf.read("manifest.json").decode("utf-8")).get("game_arch")
-            if found in ARCH_LABELS:
-                arch = found
+            manifest = self._read_manifest(payload_path)
         except Exception:
-            pass
-        self._payload_arch_cache = (payload_path, arch)
-        return arch
+            manifest = {}
+        self._payload_manifest_cache = (payload_path, manifest)
+        return manifest
+
+    def _payload_archs(self):
+        """Versões do jogo (32bit/64bit) que o pacote atende. Pacotes antigos não têm o campo: 32 bits."""
+        manifest = self._payload_manifest()
+        if manifest.get("versions"):
+            return [a for a in ARCH_LABELS if a in manifest["versions"]]
+        arch = manifest.get("game_arch")
+        return [arch if arch in ARCH_LABELS else "32bit"]
+
+    @staticmethod
+    def _version_fastfiles(manifest, arch):
+        """(.FF da versão do jogo, prefixo dos arquivos dela dentro do pacote)."""
+        versions = manifest.get("versions")
+        if not versions:
+            return manifest.get("fastfiles", []), ""
+        if arch not in versions:
+            raise RuntimeError("Não foi possível identificar se o jogo é de 32 ou de 64 bits.")
+        return versions[arch].get("fastfiles", []), f"{arch}/"
+
+    @staticmethod
+    def _detect_ff_architecture(ff_path):
+        """Versão do jogo de um .FF, ou None. O cabeçalho é igual nas duas; muda o tamanho dos ponteiros da lista
+        de textos logo no início dos dados: 4 bytes (32 bits) ou 8 bytes alinhados (64 bits)."""
+        try:
+            with open(ff_path, "rb") as f:
+                head = f.read(64 * 1024)
+            if head[:8] != b"IWffu100":
+                return None
+            lst = zlib.decompressobj().decompress(head[21:], 0x38)[0x28:0x38]
+        except (OSError, zlib.error):
+            return None
+        if lst[4:8] == b"\xff" * 4:
+            return "32bit"
+        if lst[4:8] == b"\0" * 4 and lst[8:16] == b"\xff" * 8:
+            return "64bit"
+        return None
+
+    def _detect_game_arch(self, game_dir):
+        """(versão do jogo, versão dos .FF). Sem conseguir ler o iw4sp.exe, vale a versão dos .FF."""
+        exe_arch = self._detect_pe_architecture(os.path.join(game_dir, "iw4sp.exe"))
+        zone_dir = os.path.join(game_dir, "zone", "english")
+        ff_arch = next((a for a in (self._detect_ff_architecture(os.path.join(zone_dir, f"{n}.ff"))
+                                    for n in ("common", "code_post_gfx", "ui")) if a), None)
+        return (exe_arch if exe_arch in ARCH_LABELS else ff_arch), ff_arch
+
+    def _is_translation_installed(self, zone_dir, arch):
+        """O arquivo de status existe e os .FF não são todos os originais. Uma atualização ou a verificação da
+        Steam (inclusive a que trocou o jogo de 32 pelo de 64 bits) devolve os .FF originais e deixa o arquivo de
+        status para trás: o instalador dizia "já instalada" e só oferecia restaurar."""
+        if not os.path.isfile(os.path.join(zone_dir, STATUS_FILENAME)):
+            return False
+        try:
+            fastfiles, _ = self._version_fastfiles(self._payload_manifest(), arch)
+        except RuntimeError:
+            return True
+        if not fastfiles or not all(ff.get("orig_size") for ff in fastfiles):
+            return True
+        for ff in fastfiles:
+            p = os.path.join(zone_dir, f"{ff['ff_name']}.ff")
+            if not os.path.isfile(p) or os.path.getsize(p) != ff["orig_size"]:
+                return True
+        return False
 
     def _detect_pe_architecture(self, exe_path):
         try:
@@ -624,7 +688,6 @@ class MW2GameVicioClassicInstaller:
 
         exe_path = os.path.join(game_dir, "iw4sp.exe") if game_dir else ""
         zone_dir = os.path.join(game_dir, "zone", "english") if game_dir else ""
-        status_file = os.path.join(zone_dir, STATUS_FILENAME) if zone_dir else ""
 
         self.can_proceed_install = False
 
@@ -635,26 +698,37 @@ class MW2GameVicioClassicInstaller:
             self._update_footer_buttons_for_select_page()
             return
 
-        # O pacote serve só para a versão do jogo com que foi gerado: 32 bits (2009) ou 64 bits (atualização da
-        # Steam / Microsoft Store). Os .FF das duas versões são diferentes.
-        required_arch = self._payload_game_arch()
-        arch = "unknown"
+        # Os .FF do jogo de 32 bits (2009) e de 64 bits (atualização da Steam / Microsoft Store) são diferentes: o
+        # pacote precisa ter os textos da versão deste jogo (o pacote único tem os das duas).
+        required_archs = self._payload_archs()
+        arch, ff_arch = self._detect_game_arch(game_dir)
+        self._game_arch = arch
         arch_ok = True
         if os.path.isfile(exe_path):
             self.lbl_diag_exe.config(text="• Executável: ✅ iw4sp.exe encontrado", fg="#1b7e1b")
-            arch = self._detect_pe_architecture(exe_path)
-            if arch in ARCH_LABELS and arch == required_arch:
+            if arch and ff_arch and arch != ff_arch:
+                arch_ok = False
+                self.lbl_diag_arch.config(
+                    text=f"• Versão: ❌ iw4sp.exe de {ARCH_LABELS[arch]} com arquivos de {ARCH_LABELS[ff_arch]}. "
+                         "Verifique os arquivos do jogo na Steam.", fg="#cc0000")
+            elif arch in required_archs:
                 self.lbl_diag_arch.config(text=f"• Versão: ✅ {ARCH_LABELS[arch]} (Compatível)", fg="#1b7e1b")
             elif arch in ARCH_LABELS:
                 arch_ok = False
                 self.lbl_diag_arch.config(
-                    text=f"• Versão: ❌ jogo de {ARCH_LABELS[arch]}; esta tradução é para {ARCH_LABELS[required_arch]}",
+                    text=f"• Versão: ❌ jogo de {ARCH_LABELS[arch]}; esta tradução é para "
+                         f"{ARCH_LABELS[required_archs[0]]}",
                     fg="#cc0000")
+            elif len(required_archs) > 1:
+                arch_ok = False
+                self.lbl_diag_arch.config(text="• Versão: ❌ não consegui identificar (32 ou 64 bits)", fg="#cc0000")
             else:
                 self.lbl_diag_arch.config(text="• Versão: Verificada", fg="#444444")
         else:
             self.lbl_diag_exe.config(text="• Executável: ⚠️ iw4sp.exe não achado nesta pasta", fg="#b36b00")
             self.lbl_diag_arch.config(text="• Versão: —", fg="#555555")
+            if len(required_archs) > 1 and arch not in required_archs:
+                arch_ok = False
 
         if os.path.isdir(zone_dir):
             ff_files = [f for f in os.listdir(zone_dir) if f.lower().endswith(".ff")]
@@ -663,7 +737,7 @@ class MW2GameVicioClassicInstaller:
             self.lbl_diag_exe.config(text="• Pasta 'zone\\english' não encontrada neste local!", fg="#cc0000")
             self.can_proceed_install = False
 
-        if os.path.isfile(status_file):
+        if self._is_translation_installed(zone_dir, arch):
             self.lbl_diag_status.config(text="• Status Atual: 🟢 Tradução PT-BR já instalada", fg="#1b7e1b")
             self.operation_mode_var.set("restore")
         else:
@@ -756,15 +830,15 @@ class MW2GameVicioClassicInstaller:
             self.txt_log.see("end")
 
     @staticmethod
-    def _find_version_mismatches(payload_path, zone_dir):
+    def _find_version_mismatches(payload_path, zone_dir, arch=None):
         """Compara o tamanho dos .FF do usuário com o registrado no pacote (manifest 'orig_size')."""
+        cls = MW2GameVicioClassicInstaller
         try:
-            with zipfile.ZipFile(payload_path, "r") as zf:
-                manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            fastfiles, _ = cls._version_fastfiles(cls._read_manifest(payload_path), arch)
         except Exception:
             return []
         out = []
-        for ff in manifest.get("fastfiles", []):
+        for ff in fastfiles:
             expected = ff.get("orig_size")
             if not expected:
                 continue
@@ -802,10 +876,11 @@ class MW2GameVicioClassicInstaller:
             )
             return
 
-        already_installed = os.path.isfile(os.path.join(zone_dir, STATUS_FILENAME))
+        self._game_arch = arch = self._detect_game_arch(game_dir)[0]
+        already_installed = self._is_translation_installed(zone_dir, arch)
         if mode == "install" and not already_installed:
             # Jogo ainda em Inglês: confere se os .FF são da mesma versão usada para gerar a tradução
-            mismatched = self._find_version_mismatches(payload_path, zone_dir)
+            mismatched = self._find_version_mismatches(payload_path, zone_dir, arch)
             if mismatched:
                 lista = "\n".join(f"• {m}" for m in mismatched[:8])
                 mais = f"\n... e mais {len(mismatched) - 8}" if len(mismatched) > 8 else ""
@@ -869,7 +944,7 @@ class MW2GameVicioClassicInstaller:
         curr_ff_size = os.path.getsize(target_ff_path)
         backup_path = os.path.join(self._backup_dir(zone_dir), f"{ff_name}.ff")
 
-        if mode == "restore" and os.path.isfile(backup_path):
+        if mode == "restore" and self._is_usable_backup(backup_path):
             # Restauração exata: devolve o arquivo original guardado na instalação
             tmp_target = target_ff_path + f".ptbr_{idx}_tmp"
             shutil.copy2(backup_path, tmp_target)
@@ -937,40 +1012,9 @@ class MW2GameVicioClassicInstaller:
                 timeout=OAT_TIMEOUT_SECONDS
             )
 
-            if (not os.path.isfile(built_ff) or res.returncode != 0) and os.path.isfile(unlinker_exe):
-                zone_dump_dir = os.path.join(worker_dir, "zone_dump")
-                main_search = os.path.join(game_dir, "main")
-                # (sem a pasta "main" o Unlinker trava, então o --search-path só vai quando ela existe)
-                subprocess.run(
-                    [unlinker_exe, target_ff_path] + (["--search-path", main_search] if os.path.isdir(main_search) else []),
-                    cwd=worker_dir, capture_output=True, text=True, errors="replace",
-                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                    timeout=OAT_TIMEOUT_SECONDS
-                )
-
-                cands = [os.path.join(zone_dump_dir, "zone_raw", ff_name)]
-                cands += [os.path.join(zone_dump_dir, d, ff_name) for d in OAT_DUMP_GAME_DIRNAMES]
-                cands.append(os.path.join(zone_dump_dir, ff_name))
-                ext_dir = next((c for c in cands if os.path.isdir(c)), None)
-                if ext_dir:
-                    shutil.rmtree(ff_zraw_dir, ignore_errors=True)
-                    shutil.move(ext_dir, ff_zraw_dir)
-                    shutil.rmtree(os.path.join(ff_zraw_dir, "ui"), ignore_errors=True)
-                    os.makedirs(ff_zsrc_dir, exist_ok=True)
-                    with open(os.path.join(ff_zsrc_dir, f"{ff_name}.zone"), "wb") as fz:
-                        fz.write(zone_bytes)
-                    shutil.rmtree(ff_loc_dir, ignore_errors=True)
-                    os.makedirs(ff_loc_dir, exist_ok=True)
-                    for sfname, sbytes in ff_payload_data["strs"].items():
-                        with open(os.path.join(ff_loc_dir, sfname), "wb") as fs:
-                            fs.write(sbytes)
-                    if is_common and csv_bytes is not None:
-                        ff_vid_dir = os.path.join(ff_zraw_dir, "video")
-                        os.makedirs(ff_vid_dir, exist_ok=True)
-                        with open(os.path.join(ff_vid_dir, "subtitles.csv"), "wb") as fc:
-                            fc.write(csv_bytes)
-
-                shutil.rmtree(zone_dump_dir, ignore_errors=True)
+            if not os.path.isfile(built_ff) or res.returncode != 0:
+                # Tenta mais uma vez do mesmo jeito (o antivírus pode ter segurado um arquivo). Antes o .FF era
+                # remontado a partir de todos os assets extraídos, o que gerava um arquivo diferente do original
                 res = subprocess.run(
                     cmd_linker, cwd=oat_dir, capture_output=True, text=True, errors="replace",
                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
@@ -978,7 +1022,7 @@ class MW2GameVicioClassicInstaller:
                 )
 
             if os.path.isfile(built_ff) and res.returncode == 0 and os.path.getsize(built_ff) > 64:
-                if (self._backup_this_run and not os.path.isfile(backup_path)
+                if (self._backup_this_run and not self._is_usable_backup(backup_path)
                         and self._is_verified_original(target_ff_path, ff_info)):
                     os.makedirs(os.path.dirname(backup_path), exist_ok=True)
                     tmp_bkp = backup_path + ".tmp"
@@ -999,6 +1043,14 @@ class MW2GameVicioClassicInstaller:
                 "terminar e foi interrompido. Feche outros programas pesados e tente de novo.")
         finally:
             shutil.rmtree(worker_dir, ignore_errors=True)
+
+    def _is_usable_backup(self, backup_path):
+        """A cópia existe e é da mesma versão do jogo. Quem traduziu o jogo de 32 bits com backup e depois recebeu a
+        atualização de 64 bits ainda tem as cópias antigas: restaurá-las impediria o jogo de abrir."""
+        if not os.path.isfile(backup_path):
+            return False
+        game_arch, backup_arch = getattr(self, "_game_arch", None), self._detect_ff_architecture(backup_path)
+        return not (game_arch and backup_arch) or game_arch == backup_arch
 
     # ------------------------------------------------------------------ arquivos extras
     def _is_verified_original(self, ff_path, ff_info):
@@ -1030,19 +1082,25 @@ class MW2GameVicioClassicInstaller:
         return target, backup
 
     @staticmethod
-    def _atomic_copy_bytes(data, dest):
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        tmp = dest + ".ptbr_tmp"
-        with open(tmp, "wb") as f:
-            f.write(data)
-        os.replace(tmp, dest)
+    def _file_has_content(path, data):
+        """O arquivo tem exatamente este conteúdo? Compara em blocos: os vídeos passam de 250 MB."""
+        if os.path.getsize(path) != len(data):
+            return False
+        view, pos = memoryview(data), 0
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(4 * 1024 * 1024), b""):
+                if view[pos:pos + len(block)] != block:
+                    return False
+                pos += len(block)
+        return True
 
     def _process_extra_files(self, mode, game_dir, extras, previous_records):
         """Instala (ou restaura) os arquivos extras do pacote, ex.: main/video/legal.bik.
 
-        Instalação: o arquivo original do jogo é guardado em <pasta>/_backup_original_mw2_ptbr/ antes de ser
-        substituído (só na primeira vez). Restauração: o original volta; se o arquivo não existia antes da
-        tradução, ele é apagado. Devolve (quantidade, erros, registros para o arquivo de status)."""
+        extras = [(caminho relativo, conteúdo ou função que lê o conteúdo)]. Instalação: o arquivo original do
+        jogo é MOVIDO para <pasta>/_backup_original_mw2_ptbr/ (só na primeira vez; mover não gasta tempo nem lê
+        centenas de MB para a memória). Restauração: o original volta; se o arquivo não existia antes da tradução,
+        ele é apagado. Devolve (quantidade, erros, registros para o arquivo de status)."""
         done, errors, records = 0, [], []
         prev = {r.get("path"): r for r in previous_records or []}
         for rel_path, data in extras:
@@ -1050,22 +1108,34 @@ class MW2GameVicioClassicInstaller:
             try:
                 target, backup = self._extra_target_paths(game_dir, rel_path)
                 if mode == "install":
+                    content = data() if callable(data) else data
                     existed = os.path.isfile(target)
-                    if existed and not os.path.isfile(backup):
-                        with open(target, "rb") as f:
-                            current = f.read()
-                        if current != data:  # só guarda se for o original (não uma versão já traduzida)
-                            self._atomic_copy_bytes(current, backup)
                     was_new = prev.get(rel_path, {}).get("was_new", not existed)
-                    self._atomic_copy_bytes(data, target)
+                    # só guarda se for o original (não uma versão já traduzida)
+                    keep = existed and not os.path.isfile(backup) and not self._file_has_content(target, content)
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    tmp = target + ".ptbr_tmp"
+                    try:
+                        with open(tmp, "wb") as f:
+                            f.write(content)
+                        if keep:
+                            os.makedirs(os.path.dirname(backup), exist_ok=True)
+                            os.replace(target, backup)
+                        try:
+                            os.replace(tmp, target)
+                        except OSError:
+                            if keep:
+                                os.replace(backup, target)  # o original não pode ficar fora do lugar
+                            raise
+                    finally:
+                        if os.path.isfile(tmp):
+                            os.remove(tmp)
                     records.append({"path": rel_path, "was_new": bool(was_new)})
                     self._append_log(f" -> OK: {shown} instalado")
                     done += 1
                 else:
                     if os.path.isfile(backup):
-                        with open(backup, "rb") as f:
-                            self._atomic_copy_bytes(f.read(), target)
-                        os.remove(backup)
+                        os.replace(backup, target)
                         bkp_dir = os.path.dirname(backup)
                         if os.path.isdir(bkp_dir) and not os.listdir(bkp_dir):
                             os.rmdir(bkp_dir)
@@ -1106,9 +1176,16 @@ class MW2GameVicioClassicInstaller:
             with zipfile.ZipFile(payload_path, "r") as zf:
                 namelist_set = set(zf.namelist())
                 manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-                fastfiles = manifest.get("fastfiles", [])
+                fastfiles, prefix = self._version_fastfiles(manifest, getattr(self, "_game_arch", None))
+
+                def extra_reader(name):
+                    def read():
+                        with zipfile.ZipFile(payload_path, "r") as zf_extra:
+                            return zf_extra.read(name)
+                    return read
+
                 extras = [
-                    (e["path"], zf.read(EXTRA_PREFIX + e["path"]))
+                    (e["path"], extra_reader(EXTRA_PREFIX + e["path"]))
                     for e in manifest.get("extra_files", [])
                     if EXTRA_PREFIX + e.get("path", "") in namelist_set
                 ]
@@ -1130,13 +1207,13 @@ class MW2GameVicioClassicInstaller:
                     is_common = (ff_name.lower() == "common")
                     str_files = ff_info.get("str_files", [])
 
-                    zone_text = zf.read(f"{ff_name}/zone_source/{ff_name}.zone").decode("utf-8", errors="replace")
-                    csv_arc_path = f"{ff_name}/{vid_subfolder}/subtitles.csv"
+                    zone_text = zf.read(f"{prefix}{ff_name}/zone_source/{ff_name}.zone").decode("utf-8", errors="replace")
+                    csv_arc_path = f"{prefix}{ff_name}/{vid_subfolder}/subtitles.csv"
                     csv_bytes = zf.read(csv_arc_path) if (is_common and csv_arc_path in namelist_set) else None
 
                     strs_dict = {}
                     for sfname in str_files:
-                        strs_dict[sfname] = zf.read(f"{ff_name}/{str_subfolder}/{sfname}")
+                        strs_dict[sfname] = zf.read(f"{prefix}{ff_name}/{str_subfolder}/{sfname}")
 
                     preloaded_tasks.append((idx, ff_info, {
                         "zone_text": zone_text,
@@ -1175,6 +1252,8 @@ class MW2GameVicioClassicInstaller:
             extra_records = previous_status.get("extra_files", [])
             if extras and not self.cancel_requested:
                 self._append_log(f"\n🎬 Arquivos extras ({len(extras)}):")
+                self.root.after(0, lambda: self.lbl_curr_file.config(
+                    text="Copiando vídeos..." if mode == "install" else "Restaurando vídeos..."))
                 self._extras_done, extra_errors, new_records = self._process_extra_files(
                     mode, game_dir, extras, extra_records)
                 ff_errors.extend(extra_errors)
@@ -1192,6 +1271,7 @@ class MW2GameVicioClassicInstaller:
                             "version": TRANSLATION_VERSION,
                             "author": AUTHOR_NAME,
                             "installed_at": time.strftime("%d/%m/%Y %H:%M:%S"),
+                            "game_arch": getattr(self, "_game_arch", None),
                             "modified_ffs": modified_count,
                             "extra_files": extra_records,
                             "partial": is_partial

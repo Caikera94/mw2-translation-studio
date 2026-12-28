@@ -103,6 +103,8 @@ class MW2TranslationStudioV11(
         self.translation_meta = {}
 
         self.game_dir = tk.StringVar()
+        # Pasta do MW2 da outra versão (32 x 64 bits). Preenchida, o pacote/instalador sai único para as duas
+        self.game_dir_other = tk.StringVar()
         self.oat_dir = tk.StringVar()
         self.api_provider_var = tk.StringVar(value="DeepL API (PT-BR)")
         self.deepl_key_var = tk.StringVar()

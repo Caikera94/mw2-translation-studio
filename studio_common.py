@@ -179,6 +179,25 @@ def zone_file_matches_game(path, game_dir):
     return found is None or found == expected
 
 
+def find_other_version_game_dir(game_dir):
+    """Procura, ao lado da pasta do jogo, outra instalação do MW2 com a versão que falta (32 x 64 bits).
+    Ex.: "...\\common\\Call of Duty Modern Warfare 2" e "...\\common\\Call of Duty Modern Warfare 2 32bit"."""
+    arch = game_dir_arch(game_dir)
+    if not arch:
+        return None
+    parent = os.path.dirname(os.path.abspath(game_dir))
+    try:
+        names = sorted(os.listdir(parent))
+    except OSError:
+        return None
+    for name in names:
+        cand = os.path.join(parent, name)
+        if (os.path.isdir(os.path.join(cand, "zone", "english"))
+                and game_dir_arch(cand) not in (None, arch)):
+            return cand
+    return None
+
+
 # --- OAT próprio do Studio ---
 # Cada Studio (MW1, MW2, MW3) usa o SEU OAT, numa pasta "OAT" ao lado do executável. Com um OAT só para os três,
 # a pasta OAT\zone_raw era compartilhada e um Studio pegava o .zone de outro jogo com o mesmo nome de .ff.
